@@ -1,0 +1,683 @@
+"""
+LeafDoc: Crop Disease Detection using Deep Learning
+====================================================
+A complete implementation for plant disease classification
+"""
+
+# =============================================================================
+# STEP 1: IMPORTS AND CONFIGURATION
+# =============================================================================
+
+import os
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+from pathlib import Path
+import warnings
+warnings.filterwarnings('ignore')
+
+# TensorFlow/Keras imports
+import tensorflow as tf
+from tensorflow import keras
+from tensorflow.keras import layers, models, callbacks
+from tensorflow.keras.preprocessing.image import ImageDataGenerator
+from tensorflow.keras.utils import plot_model
+
+# Sklearn for metrics
+from sklearn.metrics import classification_report, confusion_matrix
+
+# Set random seeds for reproducibility
+np.random.seed(42)
+tf.random.set_seed(42)
+
+# Configuration
+CONFIG = {
+    'image_size': (256, 256),
+    'batch_size': 32,
+    'epochs': 25,
+    'learning_rate': 0.001,
+    'num_classes': 10,
+    'train_split': 0.7,
+    'val_split': 0.15,
+    'test_split': 0.15
+}
+
+print("TensorFlow version:", tf.__version__)
+print("GPU Available:", tf.config.list_physical_devices('GPU'))
+
+
+# =============================================================================
+# STEP 2: DATA PREPARATION
+# =============================================================================
+
+def setup_directory_structure():
+    """Create project directory structure"""
+    directories = [
+        'data/raw',
+        'data/processed/train',
+        'data/processed/val', 
+        'data/processed/test',
+        'models',
+        'outputs/plots',
+        'outputs/predictions'
+    ]
+    for dir_path in directories:
+        Path(dir_path).mkdir(parents=True, exist_ok=True)
+    print("✓ Directory structure created")
+
+setup_directory_structure()
+
+
+def download_dataset_instructions():
+    """Print instructions for downloading the dataset"""
+    instructions = """
+    ╔══════════════════════════════════════════════════════════════╗
+    ║                    DATASET DOWNLOAD                          ║
+    ╠══════════════════════════════════════════════════════════════╣
+    ║  1. Go to: [kaggle.com](https://www.kaggle.com/datasets/emmarex/plantdisease)
+    ║  2. Download and extract to 'data/raw/' folder               ║
+    ║  3. Structure should be:                                     ║
+    ║     data/raw/PlantVillage/                                   ║
+    ║         ├── Tomato_healthy/                                  ║
+    ║         ├── Tomato_Early_blight/                             ║
+    ║         ├── Potato_healthy/                                  ║
+    ║         └── ... (other classes)                              ║
+    ╚══════════════════════════════════════════════════════════════╝
+    """
+    print(instructions)
+
+download_dataset_instructions()
+
+
+# Define the classes we'll use (subset for manageable training)
+SELECTED_CLASSES = [
+    'Tomato___healthy',
+    'Tomato___Early_blight',
+    'Tomato___Late_blight',
+    'Tomato___Leaf_Mold',
+    'Potato___healthy',
+    'Potato___Early_blight',
+    'Potato___Late_blight',
+    'Pepper__bell___healthy',
+    'Pepper__bell___Bacterial_spot',
+    'Tomato___Septoria_leaf_spot'
+]
+
+
+# =============================================================================
+# STEP 3: DATA LOADING AND PREPROCESSING
+# =============================================================================
+
+def create_data_generators(data_dir, image_size, batch_size):
+    """
+    Create training, validation, and test data generators
+    with data augmentation for training set
+    """
+    
+    # Training data generator with augmentation
+    train_datagen = ImageDataGenerator(
+        rescale=1./255,                    # Normalize pixel values to [0,1]
+        rotation_range=20,                 # Random rotation
+        width_shift_range=0.2,             # Horizontal shift
+        height_shift_range=0.2,            # Vertical shift
+        shear_range=0.2,                   # Shear transformation
+        zoom_range=0.2,                    # Random zoom
+        horizontal_flip=True,              # Horizontal flip
+        fill_mode='nearest',               # Fill strategy for new pixels
+        validation_split=0.2               # 20% for validation
+    )
+    
+    # Validation/Test generator (no augmentation, only rescaling)
+    test_datagen = ImageDataGenerator(
+        rescale=1./255,
+        validation_split=0.2
+    )
+    
+    # Training generator
+    train_generator = train_datagen.flow_from_directory(
+        data_dir,
+        target_size=image_size,
+        batch_size=batch_size,
+        class_mode='categorical',
+        subset='training',
+        shuffle=True,
+        classes=SELECTED_CLASSES
+    )
+    
+    # Validation generator
+    val_generator = test_datagen.flow_from_directory(
+        data_dir,
+        target_size=image_size,
+        batch_size=batch_size,
+        class_mode='categorical',
+        subset='validation',
+        shuffle=False,
+        classes=SELECTED_CLASSES
+    )
+    
+    return train_generator, val_generator
+
+# For demonstration, we'll create synthetic data if real data isn't available
+def create_synthetic_dataset():
+    """Create synthetic dataset for demonstration purposes"""
+    print("\n📁 Creating synthetic dataset for demonstration...")
+    
+    # Create synthetic images (random noise shaped like leaf images)
+    num_samples_per_class = 100
+    
+    for class_name in SELECTED_CLASSES:
+        class_dir = Path(f'data/synthetic/{class_name}')
+        class_dir.mkdir(parents=True, exist_ok=True)
+        
+        for i in range(num_samples_per_class):
+            # Generate a synthetic "leaf-like" image
+            img = np.random.randint(50, 200, (256, 256, 3), dtype=np.uint8)
+            
+            # Add some structure (gradient based on class)
+            class_idx = SELECTED_CLASSES.index(class_name)
+            img[:, :, 0] = np.clip(img[:, :, 0] + class_idx * 10, 0, 255)
+            
+            # Save image
+            plt.imsave(f'{class_dir}/img_{i:04d}.jpg', img)
+    
+    print(f"✓ Created {len(SELECTED_CLASSES) * num_samples_per_class} synthetic images")
+    return 'data/synthetic'
+
+# Check if real data exists, otherwise use synthetic
+DATA_DIR = 'data/raw/PlantVillage'
+if not os.path.exists(DATA_DIR):
+    print("⚠️  Real dataset not found. Using synthetic data for demonstration.")
+    DATA_DIR = create_synthetic_dataset()
+
+# Create generators
+print("\n📊 Creating data generators...")
+train_gen, val_gen = create_data_generators(
+    DATA_DIR, 
+    CONFIG['image_size'], 
+    CONFIG['batch_size']
+)
+
+print(f"✓ Training samples: {train_gen.samples}")
+print(f"✓ Validation samples: {val_gen.samples}")
+print(f"✓ Number of classes: {len(train_gen.class_indices)}")
+print(f"✓ Class names: {list(train_gen.class_indices.keys())}")
+
+
+# Visualize sample images
+def visualize_samples(generator, num_samples=9):
+    """Display sample images from the dataset"""
+    plt.figure(figsize=(12, 12))
+    
+    images, labels = next(generator)
+    class_names = list(generator.class_indices.keys())
+    
+    for i in range(min(num_samples, len(images))):
+        plt.subplot(3, 3, i+1)
+        plt.imshow(images[i])
+        label_idx = np.argmax(labels[i])
+        plt.title(class_names[label_idx].replace('___', '\n'), fontsize=9)
+        plt.axis('off')
+    
+    plt.suptitle('Sample Images from Dataset', fontsize=14, fontweight='bold')
+    plt.tight_layout()
+    plt.savefig('outputs/plots/sample_images.png', dpi=150)
+    plt.show()
+    print("✓ Sample visualization saved to outputs/plots/sample_images.png")
+
+visualize_samples(train_gen)
+
+
+# =============================================================================
+# STEP 4: MODEL BUILDING
+# =============================================================================
+
+def build_cnn_model(input_shape, num_classes):
+    """
+    Build a Convolutional Neural Network for image classification
+    
+    Architecture:
+    - 4 Convolutional blocks with BatchNorm and MaxPooling
+    - Global Average Pooling
+    - Dense layers with Dropout
+    - Softmax output
+    """
+    
+    model = models.Sequential([
+        # Input layer
+        layers.Input(shape=input_shape),
+        
+        # Block 1: 32 filters
+        layers.Conv2D(32, (3, 3), padding='same'),
+        layers.BatchNormalization(),
+        layers.Activation('relu'),
+        layers.MaxPooling2D((2, 2)),
+        
+        # Block 2: 64 filters
+        layers.Conv2D(64, (3, 3), padding='same'),
+        layers.BatchNormalization(),
+        layers.Activation('relu'),
+        layers.MaxPooling2D((2, 2)),
+        
+        # Block 3: 128 filters
+        layers.Conv2D(128, (3, 3), padding='same'),
+        layers.BatchNormalization(),
+        layers.Activation('relu'),
+        layers.MaxPooling2D((2, 2)),
+        
+        # Block 4: 256 filters
+        layers.Conv2D(256, (3, 3), padding='same'),
+        layers.BatchNormalization(),
+        layers.Activation('relu'),
+        layers.MaxPooling2D((2, 2)),
+        
+        # Global Average Pooling (reduces overfitting)
+        layers.GlobalAveragePooling2D(),
+        
+        # Fully connected layers
+        layers.Dense(256),
+        layers.BatchNormalization(),
+        layers.Activation('relu'),
+        layers.Dropout(0.5),  # 50% dropout for regularization
+        
+        # Output layer
+        layers.Dense(num_classes, activation='softmax')
+    ])
+    
+    return model
+
+
+# Build the model
+input_shape = (*CONFIG['image_size'], 3)  # (256, 256, 3)
+model = build_cnn_model(input_shape, CONFIG['num_classes'])
+
+# Compile the model
+model.compile(
+    optimizer=keras.optimizers.Adam(learning_rate=CONFIG['learning_rate']),
+    loss='categorical_crossentropy',
+    metrics=['accuracy']
+)
+
+# Model summary
+print("\n" + "="*60)
+print("MODEL ARCHITECTURE")
+print("="*60)
+model.summary()
+
+# Save model architecture diagram
+try:
+    plot_model(
+        model, 
+        to_file='outputs/plots/model_architecture.png',
+        show_shapes=True,
+        show_layer_names=True,
+        dpi=150
+    )
+    print("\n✓ Model architecture saved to outputs/plots/model_architecture.png")
+except:
+    print("\n⚠️  Could not save model diagram (graphviz may not be installed)")
+
+
+# =============================================================================
+# STEP 5: MODEL TRAINING
+# =============================================================================
+
+def train_model(model, train_generator, val_generator, epochs):
+    """
+    Train the model with callbacks for early stopping and checkpoints
+    """
+    
+    # Callbacks
+    callback_list = [
+        # Early stopping: stop if val_loss doesn't improve for 5 epochs
+        callbacks.EarlyStopping(
+            monitor='val_loss',
+            patience=5,
+            restore_best_weights=True,
+            verbose=1
+        ),
+        
+        # Model checkpoint: save best model
+        callbacks.ModelCheckpoint(
+            'models/best_model.keras',
+            monitor='val_accuracy',
+            save_best_only=True,
+            verbose=1
+        ),
+        
+        # Reduce learning rate when plateau
+        callbacks.ReduceLROnPlateau(
+            monitor='val_loss',
+            factor=0.2,
+            patience=3,
+            min_lr=1e-6,
+            verbose=1
+        )
+    ]
+    
+    print("\n" + "="*60)
+    print("TRAINING STARTED")
+    print("="*60)
+    
+    history = model.fit(
+        train_generator,
+        epochs=epochs,
+        validation_data=val_generator,
+        callbacks=callback_list,
+        verbose=1
+    )
+    
+    return history
+
+
+# Train the model
+history = train_model(model, train_gen, val_gen, CONFIG['epochs'])
+
+# Save the final model
+model.save('models/leafdoc_final.keras')
+print("\n✓ Model saved to models/leafdoc_final.keras")
+
+
+# =============================================================================
+# STEP 6: EVALUATION AND VISUALIZATION
+# =============================================================================
+
+def plot_training_history(history):
+    """Plot training and validation accuracy/loss curves"""
+    
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    
+    # Accuracy plot
+    axes[0].plot(history.history['accuracy'], label='Training Accuracy', 
+                 linewidth=2, color='#2ecc71')
+    axes[0].plot(history.history['val_accuracy'], label='Validation Accuracy', 
+                 linewidth=2, color='#e74c3c')
+    axes[0].set_title('Model Accuracy Over Epochs', fontsize=12, fontweight='bold')
+    axes[0].set_xlabel('Epoch')
+    axes[0].set_ylabel('Accuracy')
+    axes[0].legend(loc='lower right')
+    axes[0].grid(True, alpha=0.3)
+    axes[0].set_ylim([0, 1])
+    
+    # Loss plot
+    axes[1].plot(history.history['loss'], label='Training Loss', 
+                 linewidth=2, color='#2ecc71')
+    axes[1].plot(history.history['val_loss'], label='Validation Loss', 
+                 linewidth=2, color='#e74c3c')
+    axes[1].set_title('Model Loss Over Epochs', fontsize=12, fontweight='bold')
+    axes[1].set_xlabel('Epoch')
+    axes[1].set_ylabel('Loss')
+    axes[1].legend(loc='upper right')
+    axes[1].grid(True, alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig('outputs/plots/training_history.png', dpi=150, bbox_inches='tight')
+    plt.show()
+    print("✓ Training history saved to outputs/plots/training_history.png")
+
+plot_training_history(history)
+
+
+def evaluate_model(model, generator):
+    """Comprehensive model evaluation with metrics and confusion matrix"""
+    
+    # Get predictions
+    print("\n📊 Evaluating model...")
+    generator.reset()
+    
+    predictions = model.predict(generator, verbose=1)
+    predicted_classes = np.argmax(predictions, axis=1)
+    true_classes = generator.classes
+    class_names = list(generator.class_indices.keys())
+    
+    # Classification report
+    print("\n" + "="*60)
+    print("CLASSIFICATION REPORT")
+    print("="*60)
+    report = classification_report(
+        true_classes, 
+        predicted_classes, 
+        target_names=class_names,
+        digits=3
+    )
+    print(report)
+    
+    # Confusion matrix
+    cm = confusion_matrix(true_classes, predicted_classes)
+    
+    plt.figure(figsize=(12, 10))
+    sns.heatmap(
+        cm, 
+        annot=True, 
+        fmt='d', 
+        cmap='Blues',
+        xticklabels=[c.split('___')[-1] for c in class_names],
+        yticklabels=[c.split('___')[-1] for c in class_names]
+    )
+    plt.title('Confusion Matrix', fontsize=14, fontweight='bold')
+    plt.xlabel('Predicted Label')
+    plt.ylabel('True Label')
+    plt.xticks(rotation=45, ha='right')
+    plt.yticks(rotation=0)
+    plt.tight_layout()
+    plt.savefig('outputs/plots/confusion_matrix.png', dpi=150, bbox_inches='tight')
+    plt.show()
+    print("✓ Confusion matrix saved to outputs/plots/confusion_matrix.png")
+    
+    # Overall metrics
+    loss, accuracy = model.evaluate(generator, verbose=0)
+    print(f"\n{'='*40}")
+    print(f"OVERALL METRICS")
+    print(f"{'='*40}")
+    print(f"Test Loss:     {loss:.4f}")
+    print(f"Test Accuracy: {accuracy:.4f} ({accuracy*100:.2f}%)")
+    
+    return predicted_classes, predictions
+
+predicted_classes, predictions = evaluate_model(model, val_gen)
+
+
+# =============================================================================
+# STEP 7: PREDICTION ON NEW IMAGES
+# =============================================================================
+
+def predict_single_image(model, image_path, class_names):
+    """
+    Predict disease from a single leaf image
+    """
+    from tensorflow.keras.preprocessing import image
+    
+    # Load and preprocess image
+    img = image.load_img(image_path, target_size=CONFIG['image_size'])
+    img_array = image.img_to_array(img)
+    img_array = np.expand_dims(img_array, axis=0)
+    img_array = img_array / 255.0  # Normalize
+    
+    # Predict
+    predictions = model.predict(img_array, verbose=0)
+    predicted_class_idx = np.argmax(predictions[0])
+    confidence = predictions[0][predicted_class_idx]
+    predicted_class = class_names[predicted_class_idx]
+    
+    return predicted_class, confidence, predictions[0]
+
+
+def visualize_prediction(image_path, model, class_names):
+    """Visualize prediction with confidence scores"""
+    
+    predicted_class, confidence, all_probs = predict_single_image(
+        model, image_path, class_names
+    )
+    
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+    
+    # Show image
+    img = plt.imread(image_path)
+    axes[0].imshow(img)
+    axes[0].set_title(f'Prediction: {predicted_class}\nConfidence: {confidence:.2%}',
+                      fontsize=12, fontweight='bold')
+    axes[0].axis('off')
+    
+    # Show probability distribution
+    colors = ['#2ecc71' if i == np.argmax(all_probs) else '#3498db' 
+              for i in range(len(class_names))]
+    
+    y_pos = np.arange(len(class_names))
+    axes[1].barh(y_pos, all_probs, color=colors)
+    axes[1].set_yticks(y_pos)
+    axes[1].set_yticklabels([c.split('___')[-1] for c in class_names], fontsize=9)
+    axes[1].set_xlabel('Probability')
+    axes[1].set_title('Class Probabilities', fontsize=12, fontweight='bold')
+    axes[1].set_xlim([0, 1])
+    
+    for i, v in enumerate(all_probs):
+        axes[1].text(v + 0.01, i, f'{v:.2%}', va='center', fontsize=8)
+    
+    plt.tight_layout()
+    plt.savefig('outputs/predictions/prediction_result.png', dpi=150, bbox_inches='tight')
+    plt.show()
+    print("✓ Prediction visualization saved to outputs/predictions/")
+
+
+# Demo prediction (using a validation image)
+print("\n" + "="*60)
+print("SAMPLE PREDICTION")
+print("="*60)
+
+# Get a sample image from validation set
+sample_class = SELECTED_CLASSES[0]
+sample_dir = Path(DATA_DIR) / sample_class
+if sample_dir.exists():
+    sample_images = list(sample_dir.glob('*.jpg')) + list(sample_dir.glob('*.JPG'))
+    if sample_images:
+        class_names = list(train_gen.class_indices.keys())
+        visualize_prediction(str(sample_images[0]), model, class_names)
+
+
+# =============================================================================
+# STEP 8: CREATE INFERENCE SCRIPT
+# =============================================================================
+
+inference_script = '''
+"""
+LeafDoc Inference Script
+========================
+Use this script to make predictions on new leaf images.
+
+Usage:
+    python inference.py --image path/to/leaf_image.jpg
+"""
+
+import argparse
+import numpy as np
+import tensorflow as tf
+from tensorflow.keras.preprocessing import image
+
+# Configuration
+MODEL_PATH = 'models/leafdoc_final.keras'
+IMAGE_SIZE = (256, 256)
+
+CLASS_NAMES = [
+    'Tomato___healthy',
+    'Tomato___Early_blight',
+    'Tomato___Late_blight',
+    'Tomato___Leaf_Mold',
+    'Potato___healthy',
+    'Potato___Early_blight',
+    'Potato___Late_blight',
+    'Pepper__bell___healthy',
+    'Pepper__bell___Bacterial_spot',
+    'Tomato___Septoria_leaf_spot'
+]
+
+def load_model():
+    """Load the trained model"""
+    return tf.keras.models.load_model(MODEL_PATH)
+
+def preprocess_image(image_path):
+    """Load and preprocess an image for prediction"""
+    img = image.load_img(image_path, target_size=IMAGE_SIZE)
+    img_array = image.img_to_array(img)
+    img_array = np.expand_dims(img_array, axis=0)
+    img_array = img_array / 255.0
+    return img_array
+
+def predict(model, image_path):
+    """Make a prediction on a single image"""
+    img_array = preprocess_image(image_path)
+    predictions = model.predict(img_array, verbose=0)
+    
+    predicted_idx = np.argmax(predictions[0])
+    confidence = predictions[0][predicted_idx]
+    predicted_class = CLASS_NAMES[predicted_idx]
+    
+    # Parse class name
+    parts = predicted_class.split('___')
+    crop = parts[0]
+    condition = parts[1] if len(parts) > 1 else 'Unknown'
+    
+    return {
+        'crop': crop,
+        'condition': condition,
+        'confidence': float(confidence),
+        'is_healthy': 'healthy' in condition.lower(),
+        'all_probabilities': {
+            CLASS_NAMES[i]: float(predictions[0][i]) 
+            for i in range(len(CLASS_NAMES))
+        }
+    }
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='LeafDoc Inference')
+    parser.add_argument('--image', type=str, required=True, help='Path to leaf image')
+    args = parser.parse_args()
+    
+    print("Loading model...")
+    model = load_model()
+    
+    print(f"Analyzing image: {args.image}")
+    result = predict(model, args.image)
+    
+    print("\\n" + "="*50)
+    print("DIAGNOSIS RESULT")
+    print("="*50)
+    print(f"Crop:       {result['crop']}")
+    print(f"Condition:  {result['condition']}")
+    print(f"Confidence: {result['confidence']:.2%}")
+    print(f"Status:     {'✓ HEALTHY' if result['is_healthy'] else '⚠ DISEASE DETECTED'}")
+    print("="*50)
+'''
+
+# Save inference script
+with open('inference.py', 'w') as f:
+    f.write(inference_script)
+print("\n✓ Inference script saved to inference.py")
+
+
+# =============================================================================
+# FINAL SUMMARY
+# =============================================================================
+
+print("\n" + "="*70)
+print("PROJECT COMPLETE!")
+print("="*70)
+print("""
+Files created:
+├── models/
+│   ├── best_model.keras      (Best checkpoint during training)
+│   └── leafdoc_final.keras   (Final trained model)
+├── outputs/
+│   ├── plots/
+│   │   ├── sample_images.png
+│   │   ├── training_history.png
+│   │   └── confusion_matrix.png
+│   └── predictions/
+│       └── prediction_result.png
+└── inference.py              (Standalone prediction script)
+
+Next steps:
+1. Download the real PlantVillage dataset for better results
+2. Train for more epochs with real data
+3. Deploy as a web app using Flask/Streamlit
+4. Create a mobile app using TensorFlow Lite
+""")
